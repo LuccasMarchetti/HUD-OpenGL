@@ -1,0 +1,1 @@
+g++ triangle_egl_gbm_many.cpp -o triangle_egl_gbm_many -lEGL -lGLESv2 -lgbm

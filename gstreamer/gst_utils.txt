@@ -1,0 +1,40 @@
+Pipeline Padrão (câmera com 120 fps):
+gst-launch-1.0 -v v4l2src device=/dev/video2 ! 'image/jpeg, width=1280, height=800, framerate=120/1' ! v4l2jpegdec ! videoconvert ! identity silent=false ! fakesink
+ - Para ver o vídeo na tela, mudar fakesink para autovideosink
+
+Pipeline para mudar o formato da saída de vídeo (RGBA):
+gst-launch-1.0 v4l2src device=/dev/video4 ! image/jpeg, width=1280, height=720, framerate = 60/1, format = RGBA ! v4l2jpegdec ! fakesink sync=false
+
+Pipeline para logar performance:
+gst-launch-1.0 -v v4l2src device=/dev/video2 ! 'image/jpeg, width=1280, height=800, framerate=120/1' ! v4l2jpegdec ! videoconvert ! identity silent=false ! fakesink > timestamps_800_PC.csv 2>&1
+
+Tracer de frames:
+GST_DEBUG="GST_TRACER:7" GST_TRACERS="latency" gst-launc...
+
+
+POUUUURAAAAA
+gst-launch-1.0   v4l2src device=/dev/v4l/by-id/usb-SunplusIT_Inc_SPCA2688_AV_Camera-video-index0 ! image/jpeg,width=3840,height=2160,framerate=30/1 ! jpegdec ! videoconvert ! queue ! mux.   pulsesrc ! audioconvert ! audioresample ! queue ! voaacenc ! mux.   matroskamux name=mux ! filesink location=saida.mkv
+
+Funcionou bem:
+
+gst-launch-1.0 -v v4l2src device=/dev/video6 !   image/jpeg, width=1280, height=720, framerate=30/1 !   v4l2jpegdec !   imxvideoconvert_g2d !   v4l2h264enc extra-controls="controls,\
+video_bitrate=12000000,\
+video_peak_bitrate=15000000,\
+video_bitrate_mode=1,\
+video_gop_size=1,\
+video_b_frames=0,\
+h264_i_frame_qp_value=18,\
+h264_p_frame_qp_value=18,\
+frame_level_rate_control_enable=0,\
+h264_profile=4,\
+h264_level=11" !   rtph264pay config-interval=1 pt=96 !   udpsink host=192.168.15.3 port=5000
+
+
+
+
+
+gst-launch-1.0 v4l2src device=/dev/video6 ! image/jpeg,width=1600,height=1200,framerate=60/1 ! rtpjpegpay ! udpsink host=192.168.15.3 port=5000
+
+gst-launch-1.0 v4l2src device=/dev/video6 ! image/jpeg, width=1600, height=1200, framerate=60/1 ! v4l2jpegenc ! imxvideoconvert_g2d ! video/x-raw,format=RGBA ! queue leaky=downstream max-size-buffers=16 ! imxvideoconvert_g2d ! video/x-raw,format=YUY2 ! queue leaky=downstream max-size-buffers=16 ! jpegenc ! rtpjpegpay ! udpsink host=192.168.15.7 port=5000 sync=false async=false
+
+    gst-launch-1.0 udpsrc port=5000 caps="application/x-rtp,media=video,encoding-name=JPEG,payload=26" ! rtpjpegdepay ! jpegdec ! autovideosink

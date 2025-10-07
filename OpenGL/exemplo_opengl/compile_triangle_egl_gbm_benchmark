@@ -1,0 +1,1 @@
+g++ triangle_egl_gbm_benchmark.cpp -o triangle_egl_gbm_benchmark -lEGL -lGLESv2 -lgbm

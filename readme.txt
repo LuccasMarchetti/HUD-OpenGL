@@ -1,0 +1,1 @@
+Para Python, pegar a versão de https://github.com/astral-sh/python-build-standalone/releases, extrair numa pasta "python" no PC host e passar para a pasta Python na Toradex. O novo python a ser usado estará nessa pasta  

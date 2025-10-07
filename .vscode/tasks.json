@@ -1,0 +1,29 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+        "label": "Build with SDK",
+        "type": "shell",
+        "command": "./sdk-env.sh",
+        "args": [
+            "cmake",
+            "-S",
+            ".",
+            "-B",
+            "build",
+            "&&",
+            "cmake",
+            "--build",
+            "build"
+        ],
+        "options": {
+            "cwd": "${workspaceFolder}"
+        },
+        "problemMatcher": [],
+        "group": {
+            "kind": "build",
+            "isDefault": true
+        }
+    }
+]
+}

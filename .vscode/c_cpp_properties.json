@@ -1,0 +1,18 @@
+{
+  "configurations": [
+    {
+      "name": "Toradex SDK",
+      "includePath": [
+        "${workspaceFolder}/**",
+        "/opt/tdx-xwayland/7.3.0/sysroots/armv8a-tdx-linux/usr/include",
+        "/opt/tdx-xwayland/7.3.0/sysroots/x86_64-tdxsdk-linux/usr/include"
+      ],
+      "defines": [],
+      "compilerPath": "/opt/tdx-xwayland/7.3.0/sysroots/x86_64-tdxsdk-linux/usr/bin/aarch64-tdx-linux/aarch64-tdx-linux-gcc",
+      "cStandard": "c11",
+      "cppStandard": "c++17",
+      "intelliSenseMode": "linux-gcc-aarch64"
+    }
+  ],
+  "version": 4
+}

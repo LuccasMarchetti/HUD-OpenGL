@@ -1,0 +1,840 @@
+#include "HudRenderer.hpp"
+#include "HudDmabufUtils.hpp"
+#include <gbm.h>
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2ext.h>
+#include <gst/gst.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cmath>
+#include <stdexcept>
+#include <cstring>
+#include <vector>
+#include <chrono>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <drm_fourcc.h>
+
+// Ponteiros para funções VAO via extensão OES
+static PFNGLGENVERTEXARRAYSOESPROC glGenVertexArraysOES = nullptr;
+static PFNGLBINDVERTEXARRAYOESPROC glBindVertexArrayOES = nullptr;
+static PFNGLDELETEVERTEXARRAYSOESPROC glDeleteVertexArraysOES = nullptr;
+static bool vao_supported = false;
+
+#ifndef EGL_PLATFORM_GBM_KHR
+#define EGL_PLATFORM_GBM_KHR 0x31D7
+#endif
+
+#ifndef EGL_EXT_image_dma_buf_import
+#define EGL_EXT_image_dma_buf_import
+#endif
+
+static PFNEGLCREATEIMAGEKHRPROC my_eglCreateImageKHR = nullptr;
+static PFNEGLDESTROYIMAGEKHRPROC my_eglDestroyImageKHR = nullptr;
+
+static void ensure_egl_image_khr_loaded(EGLDisplay display) {
+    if (!my_eglCreateImageKHR) {
+        my_eglCreateImageKHR = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+        if (!my_eglCreateImageKHR) throw std::runtime_error("eglCreateImageKHR not available");
+    }
+    if (!my_eglDestroyImageKHR) {
+        my_eglDestroyImageKHR = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+        if (!my_eglDestroyImageKHR) throw std::runtime_error("eglDestroyImageKHR not available");
+    }
+}
+
+// --- Shaders e utilitários ---
+
+struct TexProgram {
+    GLuint program;
+    GLint u_tex;
+    GLint posAttrib;
+    GLint texAttrib;
+};
+
+struct HudProgram {
+    GLuint program;
+    GLint u_mvp;
+    GLint u_color;
+    GLint posAttrib;
+};
+
+static const char* vertex_shader_src = R"(
+    attribute vec2 pos;
+    uniform mat4 u_mvp;
+    void main() {
+        gl_Position = u_mvp * vec4(pos, 0.0, 1.0);
+    }
+)";
+static const char* fragment_shader_src = R"(
+    precision mediump float;
+    uniform vec4 u_color;
+    void main() {
+        gl_FragColor = u_color;
+    }
+)";
+
+// Shader para quad fullscreen com textura
+static const char* tex_vertex_shader_src = R"(
+    attribute vec2 pos;
+    attribute vec2 texcoord;
+    varying vec2 v_texcoord;
+    void main() {
+        gl_Position = vec4(pos, 0.0, 1.0);
+        v_texcoord = texcoord;
+    }
+)";
+static const char* tex_fragment_shader_src = R"(
+    precision mediump float;
+    varying vec2 v_texcoord;
+    uniform sampler2D u_tex;
+    void main() {
+        gl_FragColor = texture2D(u_tex, v_texcoord);
+    }
+)";
+
+struct Vertex { float x, y, u, v; };
+static const Vertex quad[] = {
+    { -1, -1, 0, 0 }, { 1, -1, 1, 0 },
+    { -1,  1, 0, 1 }, { 1,  1, 1, 1 }
+};
+
+static void draw_fullscreen_quad(const TexProgram& tp, GLuint tex, GLuint vao = 0, bool use_vao = false) {
+    glUseProgram(tp.program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glUniform1i(tp.u_tex, 0);
+
+    if (use_vao && vao) {
+        glBindVertexArrayOES(vao);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArrayOES(0);
+    } else {
+        glEnableVertexAttribArray(tp.posAttrib);
+        glEnableVertexAttribArray(tp.texAttrib);
+        glVertexAttribPointer(tp.posAttrib, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), &quad[0].x);
+        glVertexAttribPointer(tp.texAttrib, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), &quad[0].u);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisableVertexAttribArray(tp.posAttrib);
+        glDisableVertexAttribArray(tp.texAttrib);
+    }
+}
+
+
+
+static GLuint compile_shader(GLenum type, const char* src) {
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &src, nullptr);
+    glCompileShader(shader);
+    GLint compiled;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (!compiled) {
+        char buffer[512];
+        glGetShaderInfoLog(shader, 512, nullptr, buffer);
+        throw std::runtime_error(buffer);
+    }
+    return shader;
+}
+
+GLuint link_program(GLuint vs, GLuint fs, const std::vector<std::pair<GLuint, const char*>>& attribs) {
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    for (const auto& a : attribs)
+        glBindAttribLocation(prog, a.first, a.second);
+    glLinkProgram(prog);
+    GLint linked;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char buffer[512];
+        glGetProgramInfoLog(prog, 512, nullptr, buffer);
+        throw std::runtime_error(buffer);
+    }
+    return prog;
+}
+
+TexProgram create_tex_program() {
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, tex_vertex_shader_src);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, tex_fragment_shader_src);
+    GLuint prog = link_program(vs, fs, { {0, "pos"}, {1, "texcoord"} });
+
+    TexProgram tp;
+    tp.program = prog;
+    tp.u_tex = glGetUniformLocation(prog, "u_tex");
+    tp.posAttrib = glGetAttribLocation(prog, "pos");
+    tp.texAttrib = glGetAttribLocation(prog, "texcoord");
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    return tp;
+}
+
+HudProgram create_hud_program() {
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, vertex_shader_src);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fragment_shader_src);
+    GLuint prog = link_program(vs, fs, { {0, "pos"} });
+
+    HudProgram hp;
+    hp.program = prog;
+    hp.u_mvp = glGetUniformLocation(prog, "u_mvp");
+    hp.u_color = glGetUniformLocation(prog, "u_color");
+    hp.posAttrib = glGetAttribLocation(prog, "pos");
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    return hp;
+}
+
+
+static void set_ortho(GLint mvpUniform, int width, int height) {
+    float mvp[16] = {
+        2.0f/width, 0, 0, 0,
+        0, 2.0f/height, 0, 0,
+        0, 0, 1, 0,
+        -1, -1, 0, 1
+    };
+    glUniformMatrix4fv(mvpUniform, 1, GL_FALSE, mvp);
+}
+
+static void draw_line(const HudProgram& hp, float x1, float y1, float x2, float y2, float r, float g, float b, float a, int width, int height) {
+    GLfloat vertices[] = { x1, y1, x2, y2 };
+    glUseProgram(hp.program);
+    set_ortho(hp.u_mvp, width, height); // Use o uniform cacheado!
+    glEnableVertexAttribArray(hp.posAttrib);
+    glVertexAttribPointer(hp.posAttrib, 2, GL_FLOAT, GL_FALSE, 0, vertices);
+    glUniform4f(hp.u_color, r, g, b, a);
+    glDrawArrays(GL_LINES, 0, 2);
+    glDisableVertexAttribArray(hp.posAttrib);
+}
+
+// --- HUD Drawing (copie as funções drawPitchLadder, drawRollIndicator, etc do seu hud_egl_gbm.cpp) ---
+#define DEG2RAD (3.1415926f / 180.0f)
+#define PITCH_STEP 5
+#define PITCH_LINE_SPACING 20.0f
+#define PITCH_DISPLAY_LIMIT 150
+#define PITCH_MAJOR_LINE_LEN 350
+#define PITCH_MINOR_LINE_LEN 150
+#define PITCH_LINE_GAP 40.0f
+#define ROLL_RADIUS 250.0f
+#define TICK_ANGLE_STEP 10
+#define MAJOR_TICK_STEP 30
+#define MINOR_TICK_LEN 6.0f
+#define MAJOR_TICK_LEN 12.0f
+#define FPM_RADIUS (PITCH_LINE_GAP/8)
+#define FPM_LINE_OFFSET (FPM_RADIUS*3)
+#define HEADING_TICK_STEP_DEG 15
+#define ALT_BAR_X(w) ((w) - 20)
+#define ALT_BAR_TOP 50
+#define ALT_BAR_HEIGHT 500
+#define ALT_BAR_WIDTH 10
+#define ALT_TICK_STEP 20
+#define ALT_RANGE 100
+#define TAS_BAR_X 10
+#define TAS_BAR_TOP 50
+#define TAS_BAR_HEIGHT 500
+#define TAS_BAR_WIDTH 10
+#define TAS_TICK_STEP 1
+#define TAS_RANGE 5
+
+static void drawPitchLadder(const HudProgram& hp, float pitch, float roll, int width, int height) {
+    for (int i = -90; i <= 90; i += PITCH_STEP) {
+        float y = i * PITCH_LINE_SPACING + pitch * PITCH_LINE_SPACING;
+        if (std::abs(y) > PITCH_DISPLAY_LIMIT) continue;
+        float angle = -roll * DEG2RAD;
+        float c = cos(angle), s = sin(angle);
+        auto tx = [&](float x, float y) {
+            float cx = width/2 + c*x - s*y;
+            float cy = height/2 + s*x + c*y;
+            return std::make_pair(cx, cy);
+        };
+        if (i == 0) {
+            auto l1 = tx(-PITCH_MAJOR_LINE_LEN/2, -y);
+            auto l2 = tx(-PITCH_LINE_GAP, -y);
+            draw_line(hp, l1.first, l1.second, l2.first, l2.second, 0,1,0,1, width, height);
+            auto r1 = tx(PITCH_LINE_GAP, -y);
+            auto r2 = tx(PITCH_MAJOR_LINE_LEN/2, -y);
+            draw_line(hp, r1.first, r1.second, r2.first, r2.second, 0,1,0,1, width, height);
+        } else {
+            auto l1 = tx(-PITCH_MINOR_LINE_LEN/2, -y);
+            auto l2 = tx(-PITCH_LINE_GAP, -y);
+            draw_line(hp, l1.first, l1.second, l2.first, l2.second, 0,1,0,1, width, height);
+            auto r1 = tx(PITCH_LINE_GAP, -y);
+            auto r2 = tx(PITCH_MINOR_LINE_LEN/2, -y);
+            draw_line(hp, r1.first, r1.second, r2.first, r2.second, 0,1,0,1, width, height);
+        }
+    }
+}
+static void drawRollIndicator(const HudProgram& hp, float roll, int width, int height) {
+    float cx = width/2, cy = height/2;
+    for (int a = -60; a < 60; a += 2) {
+        float a1 = (a + roll) * DEG2RAD, a2 = (a+2 + roll) * DEG2RAD;
+        float x1 = cx + sin(a1) * ROLL_RADIUS, y1 = cy - cos(a1) * ROLL_RADIUS;
+        float x2 = cx + sin(a2) * ROLL_RADIUS, y2 = cy - cos(a2) * ROLL_RADIUS;
+        draw_line(hp, x1, y1, x2, y2, 0,1,0,1, width, height);
+    }
+    for (int angle = -60; angle <= 60; angle += TICK_ANGLE_STEP) {
+        float a = (angle + roll) * DEG2RAD;
+        float tickLen = (angle % MAJOR_TICK_STEP == 0) ? MAJOR_TICK_LEN : MINOR_TICK_LEN;
+        float x1 = cx + sin(a) * (ROLL_RADIUS - tickLen);
+        float y1 = cy - cos(a) * (ROLL_RADIUS - tickLen);
+        float x2 = cx + sin(a) * (ROLL_RADIUS);
+        float y2 = cy - cos(a) * (ROLL_RADIUS);
+        draw_line(hp, x1, y1, x2, y2, 0,1,0,1, width, height);
+    }
+}
+static void drawFPM(const HudProgram& hp, int width, int height) {
+    float cx = width/2, cy = height/2;
+    int N = 32;
+    for (int i = 0; i < N; ++i) {
+        float a1 = i * 2 * M_PI / N, a2 = (i+1) * 2 * M_PI / N;
+        float x1 = cx + cos(a1) * FPM_RADIUS, y1 = cy + sin(a1) * FPM_RADIUS;
+        float x2 = cx + cos(a2) * FPM_RADIUS, y2 = cy + sin(a2) * FPM_RADIUS;
+        draw_line(hp, x1, y1, x2, y2, 0,1,0,1, width, height);
+    }
+    draw_line(hp, cx-FPM_RADIUS, cy, cx-FPM_LINE_OFFSET-FPM_RADIUS, cy, 0,1,0,1, width, height);
+    draw_line(hp, cx+FPM_RADIUS, cy, cx+FPM_LINE_OFFSET+FPM_RADIUS, cy, 0,1,0,1, width, height);
+    draw_line(hp, cx, cy-FPM_RADIUS, cx, cy-FPM_LINE_OFFSET/1.5-FPM_RADIUS, 0,1,0,1, width, height);
+}
+static void drawHeadingTape(const HudProgram& hp, float yaw, int width, int height) {
+    float y = 40;
+    float cx = width/2;
+    for (int a = -60; a <= 60; a += HEADING_TICK_STEP_DEG) {
+        float angle = yaw + a;
+        if (angle < 0) angle += 360;
+        if (angle >= 360) angle -= 360;
+        float x = cx + a * 8;
+        draw_line(hp, x, y, x, y+20, 0,1,0,1, width, height);
+    }
+    draw_line(hp, cx-20, y+30, cx+20, y+30, 0,1,0,1, width, height);
+}
+static void drawAltitudeBar(const HudProgram& hp, float altitude, int width, int height) {
+    float altMin = altitude - ALT_RANGE, altMax = altitude + ALT_RANGE;
+    for (int a = altMin; a <= altMax; a += ALT_TICK_STEP) {
+        float norm = (a - altMin) / (altMax - altMin);
+        float y = ALT_BAR_TOP + ALT_BAR_HEIGHT - norm * ALT_BAR_HEIGHT;
+        draw_line(hp, ALT_BAR_X(width), y, ALT_BAR_X(width)+8, y, 0,1,0,1, width, height);
+    }
+    float norm = (altitude - altMin) / (altMax - altMin);
+    float y = ALT_BAR_TOP + ALT_BAR_HEIGHT - norm * ALT_BAR_HEIGHT;
+    draw_line(hp, ALT_BAR_X(width)+ALT_BAR_WIDTH, y-10, ALT_BAR_X(width)+ALT_BAR_WIDTH+20, y, 0,1,0,1, width, height);
+    draw_line(hp, ALT_BAR_X(width)+ALT_BAR_WIDTH, y+10, ALT_BAR_X(width)+ALT_BAR_WIDTH+20, y, 0,1,0,1, width, height);
+}
+static void drawTASBar(const HudProgram& hp, float tas, int width, int height) {
+    float TASMin = tas - TAS_RANGE, TASMax = tas + TAS_RANGE;
+    for (int a = TASMin; a <= TASMax; a += TAS_TICK_STEP) {
+        float norm = (a - TASMin) / (TASMax - TASMin);
+        float y = TAS_BAR_TOP + TAS_BAR_HEIGHT - norm * TAS_BAR_HEIGHT;
+        draw_line(hp, TAS_BAR_X, y, TAS_BAR_X+8, y, 0,1,0,1, width, height);
+    }
+    float norm = (tas - TASMin) / (TASMax - TASMin);
+    float y = TAS_BAR_TOP + TAS_BAR_HEIGHT - norm * TAS_BAR_HEIGHT;
+    draw_line(hp, TAS_BAR_X, y-10, TAS_BAR_X-20, y, 0,1,0,1, width, height);
+    draw_line(hp, TAS_BAR_X, y+10, TAS_BAR_X-20, y, 0,1,0,1, width, height);
+}
+
+// Salva um buffer ARGB como BMP 24 bits (compatível)
+void save_bmp(const char* filename, uint8_t* data, int width, int height) {
+    FILE* f = fopen(filename, "wb");
+    if (!f) return;
+
+    int row_padded = (width * 3 + 3) & (~3);
+    int filesize = 54 + row_padded * height;
+
+    unsigned char bmpfileheader[14] = {
+        'B','M',  // Signature
+        0,0,0,0,  // File size
+        0,0,      // Reserved
+        0,0,      // Reserved
+        54,0,0,0  // Data offset
+    };
+    unsigned char bmpinfoheader[40] = {
+        40,0,0,0, // Header size
+        0,0,0,0,  // Width
+        0,0,0,0,  // Height
+        1,0,      // Planes
+        24,0,     // Bits per pixel
+        0,0,0,0,  // Compression
+        0,0,0,0,  // Image size
+        0,0,0,0,  // X pixels per meter
+        0,0,0,0,  // Y pixels per meter
+        0,0,0,0,  // Total colors
+        0,0,0,0   // Important colors
+    };
+
+    bmpfileheader[ 2] = (unsigned char)(filesize    );
+    bmpfileheader[ 3] = (unsigned char)(filesize>> 8);
+    bmpfileheader[ 4] = (unsigned char)(filesize>>16);
+    bmpfileheader[ 5] = (unsigned char)(filesize>>24);
+
+    bmpinfoheader[ 4] = (unsigned char)(width    );
+    bmpinfoheader[ 5] = (unsigned char)(width>> 8);
+    bmpinfoheader[ 6] = (unsigned char)(width>>16);
+    bmpinfoheader[ 7] = (unsigned char)(width>>24);
+    bmpinfoheader[ 8] = (unsigned char)(height    );
+    bmpinfoheader[ 9] = (unsigned char)(height>> 8);
+    bmpinfoheader[10] = (unsigned char)(height>>16);
+    bmpinfoheader[11] = (unsigned char)(height>>24);
+
+    fwrite(bmpfileheader, 1, 14, f);
+    fwrite(bmpinfoheader, 1, 40, f);
+
+    std::vector<unsigned char> row(row_padded);
+
+    for (int y = height-1; y >= 0; y--) {
+        for (int x = 0; x < width; x++) {
+            uint8_t* px = &data[4*(y*width + x)];
+            row[x*3+0] = px[2]; // B
+            row[x*3+1] = px[1]; // G
+            row[x*3+2] = px[0]; // R
+        }
+        fwrite(row.data(), 1, row_padded, f);
+    }
+    fclose(f);
+}
+
+static void draw_fps(const HudProgram& hp, float fps, int width, int height);
+
+// --- Implementação da classe ---
+// ...includes e utilitários...
+
+struct HudRenderer::Impl {
+    bool vao_supported = false;
+    GLuint vao_quad = 0;
+
+    int width, height; // Tamanho do HUD (em pixels)
+    int drm_fd;        // File descriptor do DRM (acesso ao hardware de vídeo)
+    gbm_device* gbm;   // Dispositivo GBM para criar buffers de vídeo
+    EGLDisplay egl_display; // Display EGL (ponte entre OpenGL e o SO)
+    EGLConfig egl_config;   // Configuração do contexto EGL
+    EGLContext egl_context; // Contexto OpenGL ES 2.0
+    HudProgram hud_program;        // Programa de shaders OpenGL
+    TexProgram tex_program_struct; // Programa para desenhar textura (vídeo)
+    EGLSurface pbuffer = EGL_NO_SURFACE;
+    
+
+    std::deque<gbm_bo*> bo_pool; // Fila de buffers GBM livres para reutilizar
+    const int MAX_BO_POOL = 32;  // Máximo de buffers simultâneos
+    int total_bos = 0;           // Quantos buffers existem no total
+
+    gbm_bo* current_bo = nullptr; // Buffer atual em uso
+    EGLImage egl_img = EGL_NO_IMAGE; // Imagem EGL associada ao buffer
+    GLuint fbo = 0, tex = 0;         // Framebuffer e textura OpenGL atuais
+
+    Impl(int w, int h)
+        : width(w), height(h), drm_fd(-1), gbm(nullptr), egl_display(EGL_NO_DISPLAY),
+          egl_config(nullptr), egl_context(EGL_NO_CONTEXT)
+    {
+        drm_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+        if (drm_fd < 0) throw std::runtime_error("Failed to open /dev/dri/renderD128");
+        gbm = gbm_create_device(drm_fd);
+        if (!gbm) throw std::runtime_error("Failed to create gbm device");
+
+        glGenVertexArraysOES = (PFNGLGENVERTEXARRAYSOESPROC)eglGetProcAddress("glGenVertexArraysOES");
+        glBindVertexArrayOES = (PFNGLBINDVERTEXARRAYOESPROC)eglGetProcAddress("glBindVertexArrayOES");
+        glDeleteVertexArraysOES = (PFNGLDELETEVERTEXARRAYSOESPROC)eglGetProcAddress("glDeleteVertexArraysOES");
+
+        vao_supported = glGenVertexArraysOES && glBindVertexArrayOES && glDeleteVertexArraysOES;
+        if (vao_supported) {
+            printf("VAO (OES) suportado!\n");
+            glGenVertexArraysOES(1, &vao_quad);
+            glBindVertexArrayOES(vao_quad);// Vincula os atributos uma vez
+            glEnableVertexAttribArray(0); // pos
+            glEnableVertexAttribArray(1); // texcoord
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), &quad[0].x);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), &quad[0].u);
+            glBindVertexArrayOES(0);
+        } else {
+            printf("VAO (OES) não disponível, usando modo legacy.\n");
+        }
+
+        egl_display = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, nullptr);
+        if (egl_display == EGL_NO_DISPLAY) throw std::runtime_error("Failed to get EGL display");
+        if (!eglInitialize(egl_display, nullptr, nullptr)) throw std::runtime_error("Failed to initialize EGL");
+
+        static const EGLint config_attribs[] = {
+            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8,
+            EGL_NONE
+        };
+        EGLint num_configs;
+
+        if (!eglChooseConfig(egl_display, config_attribs, &egl_config, 1, &num_configs) || num_configs == 0)
+            throw std::runtime_error("Failed to choose EGL config");
+
+        static const EGLint context_attribs[] = {
+            EGL_CONTEXT_CLIENT_VERSION, 2,
+            EGL_NONE
+        };
+
+        egl_context = eglCreateContext(egl_display, egl_config, EGL_NO_CONTEXT, context_attribs);
+        if (egl_context == EGL_NO_CONTEXT) throw std::runtime_error("Failed to create EGL context");
+        
+        static const EGLint pbuffer_attribs[] = {
+            EGL_WIDTH, width,
+            EGL_HEIGHT, height,
+            EGL_NONE,
+        };
+        pbuffer = eglCreatePbufferSurface(egl_display, egl_config, pbuffer_attribs);
+
+        if (pbuffer == EGL_NO_SURFACE)
+            throw std::runtime_error("Failed to create EGL pbuffer surface");
+        
+        if (!eglMakeCurrent(egl_display, pbuffer, pbuffer, egl_context))
+            throw std::runtime_error("Failed to make EGL context current");
+    
+        
+        tex_program_struct = create_tex_program();
+
+        if (!eglMakeCurrent(egl_display, pbuffer, pbuffer, egl_context))
+            throw std::runtime_error("Failed to make EGL context current");
+
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+        hud_program = create_hud_program();
+    }
+
+    ~Impl() {
+        if (egl_display != EGL_NO_DISPLAY) {
+            eglMakeCurrent(egl_display, pbuffer, pbuffer, EGL_NO_CONTEXT);
+            if (egl_context != EGL_NO_CONTEXT) eglDestroyContext(egl_display, egl_context);
+            eglTerminate(egl_display);
+        }
+        if (gbm) gbm_device_destroy(gbm);
+        if (drm_fd >= 0) close(drm_fd);
+        if (current_bo) gbm_bo_destroy(current_bo);
+        if (egl_img != EGL_NO_IMAGE) eglDestroyImage(egl_display, egl_img);
+        if (tex) glDeleteTextures(1, &tex);
+        if (fbo) glDeleteFramebuffers(1, &fbo);
+        // Libera BOs restantes do pool
+        for (auto* bo : bo_pool) {
+            gbm_bo_destroy(bo);
+            total_bos--;
+        }
+        if (vao_supported && vao_quad) {
+            glDeleteVertexArraysOES(1, &vao_quad);
+        }
+
+    }
+
+    void create_gbm_bo_and_fbo() {
+        if (!eglMakeCurrent(egl_display, pbuffer, pbuffer, egl_context)) {
+            printf("Falha ao ativar contexto EGL!\n");
+            return;
+        }
+
+        if (fbo) {
+            glDeleteFramebuffers(1, &fbo);
+            fbo = 0;
+        }
+        if (tex) {
+            glDeleteTextures(1, &tex);
+            tex = 0;
+        }
+        if (egl_img != EGL_NO_IMAGE) {
+            eglDestroyImage(egl_display, egl_img);
+            egl_img = EGL_NO_IMAGE;
+        }
+        gbm_bo* bo = nullptr;
+        // Controle síncrono: sem mutex, sem sleep, só polling
+        printf("total_bos: %d, pool: %zu\n", total_bos, bo_pool.size());
+        if (!bo_pool.empty()) {
+            bo = bo_pool.front();
+            bo_pool.pop_front();
+        } else if (total_bos < MAX_BO_POOL) {
+            bo = gbm_bo_create(gbm, width, height, GBM_FORMAT_ARGB8888, GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+            if (!bo) throw std::runtime_error("Failed to create gbm_bo");
+            total_bos++;
+        } else {
+            // Nenhum BO livre e já atingiu o limite: pule o frame!
+            // printf("Nenhum BO livre, pulando frame!\n");
+            return;
+        }
+        current_bo = bo;
+
+        if (!current_bo) throw std::runtime_error("current_bo é nulo após pool/criação!");
+
+        // Substitua a criação do EGLImage por:
+        int fd = gbm_bo_get_fd(current_bo);
+        EGLint attribs[] = {
+            EGL_WIDTH, width,
+            EGL_HEIGHT, height,
+            EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ARGB8888,  // Use DRM_FORMAT_* aqui
+            EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT, gbm_bo_get_stride(current_bo),
+            EGL_NONE
+        };
+        ensure_egl_image_khr_loaded(egl_display);
+        egl_img = my_eglCreateImageKHR(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs);
+        if (egl_img == EGL_NO_IMAGE) throw std::runtime_error("Failed to create EGLImage");
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        // Vincula EGLImage à textura
+        static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC my_glEGLImageTargetTexture2DOES = nullptr;
+        if (!my_glEGLImageTargetTexture2DOES) {
+            my_glEGLImageTargetTexture2DOES = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)
+                eglGetProcAddress("glEGLImageTargetTexture2DOES");
+            if (!my_glEGLImageTargetTexture2DOES)
+                throw std::runtime_error("glEGLImageTargetTexture2DOES not available");
+        }
+        my_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, egl_img);
+
+                // Criação do framebuffer
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        
+        // Anexe a textura ao framebuffer
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        GLenum fbStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (fbStatus != GL_FRAMEBUFFER_COMPLETE) {
+            printf("glCheckFramebufferStatus = 0x%x\n", fbStatus);
+            throw std::runtime_error("Framebuffer incompleto após attach da textura!");
+        }
+    }
+
+    void draw(const HudParams& params, uint8_t* /*rgba_buffer*/) {
+        auto t_draw_start = std::chrono::high_resolution_clock::now();
+        eglMakeCurrent(egl_display, pbuffer, pbuffer, egl_context);
+        printf("Passei aqui");
+        create_gbm_bo_and_fbo();
+        printf("Passei aqui");
+        if (!current_bo) return; // Se não conseguiu BO, não desenha!
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glViewport(0, 0, width, height);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        // Chama as funções do HUD
+        drawPitchLadder(hud_program, params.pitch, params.roll, width, height);
+        drawRollIndicator(hud_program, params.roll, width, height);
+        drawFPM(hud_program, width, height);
+        drawHeadingTape(hud_program, params.yaw, width, height);
+        drawAltitudeBar(hud_program, params.altitude, width, height);
+        drawTASBar(hud_program, params.tas, width, height);
+        draw_fps(hud_program, params.fps, width, height);
+
+        auto t_draw_end = std::chrono::high_resolution_clock::now();
+        printf("HUD draw: %ld ms\n",
+            std::chrono::duration_cast<std::chrono::milliseconds>(t_draw_end - t_draw_start).count());
+    }
+
+    int get_dmabuf_fd() const {
+        if (!current_bo) return -1;
+        return gbm_bo_get_fd(current_bo);
+    }
+};
+
+// Fora do Impl, método público:
+void HudRenderer::release_bo(gbm_bo* bo) {
+    // Controle síncrono: sem mutex
+    if (!bo) return;
+    if (impl_->bo_pool.size() < impl_->MAX_BO_POOL) {
+        impl_->bo_pool.push_back(bo);
+        printf("BO devolvido ao pool. total_bos: %d, pool: %zu\n", impl_->total_bos, impl_->bo_pool.size());
+    } else {
+        printf("BO destruído.");
+        gbm_bo_destroy(bo);
+        impl_->total_bos--;
+        printf("BO destruído. total_bos: %d, pool: %zu\n", impl_->total_bos, impl_->bo_pool.size());
+    }
+}
+
+gbm_bo* HudRenderer::get_gbm_bo() const {
+    return impl_->current_bo;
+}
+
+void HudRenderer::render_dmabuf(int video_fd, int video_width, int video_height, const HudParams& params) {
+
+    using clock = std::chrono::high_resolution_clock;
+    auto t0 = clock::now();
+    ensure_egl_image_khr_loaded(impl_->egl_display);
+    auto t1 = clock::now();
+
+    // 0. Garante contexto ativo ANTES de qualquer OpenGL
+    if (!eglMakeCurrent(impl_->egl_display, impl_->pbuffer, impl_->pbuffer, impl_->egl_context)) {
+        printf("Falha ao ativar contexto EGL!\n");
+        return;
+    }
+
+    auto t2 = clock::now();
+
+    if (video_fd < 0) {
+        printf("DMABUF fd inválido!\n");
+        return;
+    }
+
+    // 1. Cria EGLImage a partir do fd do vídeo
+    EGLint attribs[] = {
+        EGL_WIDTH, video_width,
+        EGL_HEIGHT, video_height,
+        EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ARGB8888, // ajuste conforme o formato do seu pipeline
+        EGL_DMA_BUF_PLANE0_FD_EXT, video_fd,
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+        EGL_DMA_BUF_PLANE0_PITCH_EXT, video_width * 4,
+        EGL_NONE
+    };
+    EGLImageKHR video_img = my_eglCreateImageKHR(
+        impl_->egl_display,
+        EGL_NO_CONTEXT,
+        EGL_LINUX_DMA_BUF_EXT,
+        nullptr,
+        attribs
+    );
+
+    auto t3 = clock::now();
+
+    if (video_img == EGL_NO_IMAGE_KHR) {
+        printf("Falha ao criar EGLImage do vídeo!\n");
+        return;
+    }
+
+    // 2. Cria textura OpenGL a partir da EGLImage
+    GLuint video_tex = 0;
+    glGenTextures(1, &video_tex);
+    glBindTexture(GL_TEXTURE_2D, video_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = nullptr;
+    if (!glEGLImageTargetTexture2DOES) {
+        glEGLImageTargetTexture2DOES = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    }
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, video_img);
+
+    auto t4 = clock::now();
+
+    // 3. Prepara FBO do HUD (igual já faz)
+    impl_->create_gbm_bo_and_fbo();
+
+    auto t5 = clock::now();
+
+    glBindFramebuffer(GL_FRAMEBUFFER, impl_->fbo);
+    glViewport(0, 0, impl_->width, impl_->height);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!eglMakeCurrent(impl_->egl_display, impl_->pbuffer, impl_->pbuffer, impl_->egl_context)) {
+        printf("Falha ao ativar contexto EGL!\n");
+        return;
+    }
+    
+    draw_fullscreen_quad(impl_->tex_program_struct, video_tex, impl_->vao_quad, impl_->vao_supported);
+
+    auto t6 = clock::now();
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    
+    // 5. Desenha o HUD por cima (igual já faz)
+    auto t7 = clock::now();
+    drawPitchLadder(impl_->hud_program, params.pitch, params.roll, impl_->width, impl_->height);
+    drawRollIndicator(impl_->hud_program, params.roll, impl_->width, impl_->height);
+    drawFPM(impl_->hud_program, impl_->width, impl_->height);
+    drawHeadingTape(impl_->hud_program, params.yaw, impl_->width, impl_->height);
+    drawAltitudeBar(impl_->hud_program, params.altitude, impl_->width, impl_->height);
+    drawTASBar(impl_->hud_program, params.tas, impl_->width, impl_->height);
+    draw_fps(impl_->hud_program, params.fps, impl_->width, impl_->height);
+
+    auto t8 = clock::now();
+
+    glFinish();
+
+    auto t9 = clock::now();
+
+    // 6. Libera recursos temporários
+    glDeleteTextures(1, &video_tex);
+    printf("video_tex = %u\n", video_tex);
+    my_eglDestroyImageKHR(impl_->egl_display, video_img);
+
+    // Imprime tempos de cada etapa
+    auto ms = [](auto a, auto b) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    printf("TIMING HudRenderer: "
+           "egl_image_khr=%ldms, "
+           "eglMakeCurrent=%ldms, "
+           "eglCreateImage=%ldms, "
+           "glGenTex/EGLImageTarget=%ldms, "
+           "create_gbm_bo_and_fbo=%ldms, "
+           "draw_fullscreen_quad=%ldms, "
+           "HUD_draw=%ldms, "
+           "glFinish=%ldms, "
+           "total=%ldms\n",
+        ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4), ms(t4, t5),
+        ms(t5, t6), ms(t7, t8), ms(t8, t9), ms(t0, t9));
+
+}
+
+HudRenderer::HudRenderer(int width, int height)
+    : impl_(new Impl(width, height)) {}
+
+HudRenderer::~HudRenderer() {
+    delete impl_;
+}
+
+void HudRenderer::render(uint8_t* /*rgba_buffer*/, const HudParams& params) {
+    impl_->draw(params, nullptr);
+}
+
+int HudRenderer::get_dmabuf_fd() const {
+    return impl_->get_dmabuf_fd();
+}
+
+// Desenha um dígito simples usando retângulos (para cada número)
+static void draw_digit(const HudProgram& hp, int digit, float x, float y, float size, float r, float g, float b, float a, int width, int height) {
+    // Defina segmentos para cada dígito (estilo "7 segmentos")
+    static const int segments[10][7] = {
+        {1,1,1,1,1,1,0}, // 0
+        {0,1,1,0,0,0,0}, // 1
+        {1,1,0,1,1,0,1}, // 2
+        {1,1,1,1,0,0,1}, // 3
+        {0,1,1,0,0,1,1}, // 4
+        {1,0,1,1,0,1,1}, // 5
+        {1,0,1,1,1,1,1}, // 6
+        {1,1,1,0,0,0,0}, // 7
+        {1,1,1,1,1,1,1}, // 8
+        {1,1,1,1,0,1,1}  // 9
+    };
+    float seg_len = size;
+    float seg_thick = size / 5.0f;
+    float sx = x, sy = y;
+    // Segmentos: A, B, C, D, E, F, G
+    // A
+    if (segments[digit][0]) draw_line(hp, sx, sy, sx+seg_len, sy, r,g,b,a, width, height);
+    // B
+    if (segments[digit][1]) draw_line(hp, sx+seg_len, sy, sx+seg_len, sy+seg_len, r,g,b,a, width, height);
+    // C
+    if (segments[digit][2]) draw_line(hp, sx+seg_len, sy+seg_len, sx+seg_len, sy+2*seg_len, r,g,b,a, width, height);
+    // D
+    if (segments[digit][3]) draw_line(hp, sx, sy+2*seg_len, sx+seg_len, sy+2*seg_len, r,g,b,a, width, height);
+    // E
+    if (segments[digit][4]) draw_line(hp, sx, sy+seg_len, sx, sy+2*seg_len, r,g,b,a, width, height);
+    // F
+    if (segments[digit][5]) draw_line(hp, sx, sy, sx, sy+seg_len, r,g,b,a, width, height);
+    // G
+    if (segments[digit][6]) draw_line(hp, sx, sy+seg_len, sx+seg_len, sy+seg_len, r,g,b,a, width, height);
+}
+
+static void draw_fps(const HudProgram& hp, float fps, int width, int height) {
+    // Desenha o FPS no canto superior esquerdo
+    int x0 = 40, y0 = 40;
+    float size = 30.0f;
+    int fps_int = static_cast<int>(fps + 0.5f);
+    int digits[4] = {0,0,0,0};
+    digits[0] = (fps_int / 1000) % 10;
+    digits[1] = (fps_int / 100) % 10;
+    digits[2] = (fps_int / 10) % 10;
+    digits[3] = fps_int % 10;
+    for (int i = 0; i < 4; ++i) {
+        draw_digit(hp, digits[i], x0 + i*(size+8), y0, size, 1,1,0,1, width, height);
+    }
+}

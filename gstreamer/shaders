@@ -1,0 +1,65 @@
+#version 100
+precision mediump float;
+
+uniform sampler2D tex;
+uniform float time; // tempo animado, pode ser pitch
+varying vec2 v_texcoord;
+
+// Parâmetros do ladder (adaptados do seu HUD)
+const float PITCH_STEP = 0.083;         // 5/60 (aprox. 5 pixels em 60 de altura normalizada)
+const float PITCH_LINE_SPACING = 0.033; // 20/600 (aprox. 20 pixels em 600 de altura)
+const float PITCH_DISPLAY_LIMIT = 0.25; // 150/600 (aprox. 150 pixels em 600 de altura)
+const float PITCH_MAJOR_LINE_LEN = 0.22; // 350/1600 (aprox. 350 pixels em 1600 de largura)
+const float PITCH_MINOR_LINE_LEN = 0.093; // 150/1600
+const float PITCH_LINE_GAP = 0.025;     // 40/1600
+
+void main() {
+    vec4 base = texture2D(tex, v_texcoord);
+
+    // Pitch animado (seno do tempo)
+    float pitch = sin(time) * 0.15; // animação do pitch, amplitude ajustada
+
+    float center_y = 0.5; // centro vertical normalizado
+    float color = 0.0;
+
+    // Loop para desenhar linhas do ladder
+    for (float i = -0.25; i <= 0.25; i += PITCH_STEP) { // -90 a 90, adaptado para espaço normalizado
+        float y = i * PITCH_LINE_SPACING + pitch;
+        if (abs(y) > PITCH_DISPLAY_LIMIT) continue;
+
+        float y_line = center_y - y; // invertido para coordenada de tela
+
+        // Linhas principais (i == 0)
+        if (abs(i) < 0.001) {
+            // Esquerda
+            if (v_texcoord.x > 0.5 - PITCH_MAJOR_LINE_LEN/2 && v_texcoord.x < 0.5 - PITCH_LINE_GAP &&
+                abs(v_texcoord.y - y_line) < 0.003) {
+                color = 1.0;
+            }
+            // Direita
+            if (v_texcoord.x > 0.5 + PITCH_LINE_GAP && v_texcoord.x < 0.5 + PITCH_MAJOR_LINE_LEN/2 &&
+                abs(v_texcoord.y - y_line) < 0.003) {
+                color = 1.0;
+            }
+        } else {
+            // Linhas secundárias
+            // Esquerda
+            if (v_texcoord.x > 0.5 - PITCH_MINOR_LINE_LEN/2 && v_texcoord.x < 0.5 - PITCH_LINE_GAP &&
+                abs(v_texcoord.y - y_line) < 0.002) {
+                color = 1.0;
+            }
+            // Direita
+            if (v_texcoord.x > 0.5 + PITCH_LINE_GAP && v_texcoord.x < 0.5 + PITCH_MINOR_LINE_LEN/2 &&
+                abs(v_texcoord.y - y_line) < 0.002) {
+                color = 1.0;
+            }
+        }
+    }
+
+    // Verde para as linhas do ladder
+    if (color > 0.0) {
+        gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); // verde
+    } else {
+        gl_FragColor = base;
+    }
+}
